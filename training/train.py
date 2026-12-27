@@ -95,7 +95,7 @@ def summarise(metrics: np.ndarray, n_steps: int) -> dict:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run", default="main", help="name of the training run")
-    parser.add_argument("--threads", type=int, default=20, help="CPU threads (lower = PC stays usable)")
+    parser.add_argument("--threads", type=int, default=16, help="CPU threads (lower = PC stays usable)")
     parser.add_argument("--matches", type=int, default=960, help="matches played at the same time")
     parser.add_argument("--coach", action="store_true", help="start a new run that is coached by Nexto")
     parser.add_argument("--lr", type=float, default=3e-4, help="learning rate")
