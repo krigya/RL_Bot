@@ -1,8 +1,10 @@
 """Simulator processes. Each one runs many matches at once and talks to the trainer through shared memory."""
 
+import ctypes
 import multiprocessing as mp
 import random
 import signal
+import sys
 import time
 from multiprocessing.shared_memory import SharedMemory
 
@@ -36,8 +38,30 @@ class SharedArrays:
             offset += (int(np.prod(shape)) * np.dtype(dtype).itemsize + 63) // 64 * 64
 
 
+def run_at_full_speed():
+    """
+    Asks Windows not to slow this process down. After a while Windows treats a long-running
+    background program as unimportant, which halves the training speed.
+    """
+    if sys.platform != "win32":
+        return
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.SetProcessInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong]
+    # PROCESS_POWER_THROTTLING_STATE: version 1, take control of speed and timer throttling, both off
+    settings = (ctypes.c_ulong * 3)(1, 1 | 4, 0)
+    kernel32.SetProcessInformation(kernel32.GetCurrentProcess(), 4, settings, ctypes.sizeof(settings))
+
+
+def keep_awake():
+    """Stops the PC from going to sleep until this program ends. The screen can still turn off."""
+    if sys.platform == "win32":
+        ctypes.WinDLL("kernel32").SetThreadExecutionState(ctypes.c_uint(0x80000000 | 0x00000001))
+
+
 def worker(shm_name, n_matches, first, count, go, done, seed, starts):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    run_at_full_speed()
     random.seed(seed)
     np.random.seed(seed)
     shared = SharedArrays(n_matches, shm_name)
@@ -91,6 +115,7 @@ class Simulators:
     """Steps every match in parallel. starts: use these starting situations instead of the stage's."""
 
     def __init__(self, n_procs: int, matches_per_proc: int, stage: int, starts: dict | None = None):
+        run_at_full_speed()
         self.n_matches = n_procs * matches_per_proc
         self.shared = SharedArrays(self.n_matches)
         self.shared.stage[0] = stage

@@ -106,7 +106,7 @@ def main():
     from coach import Coach
     from ppo import Learner, make_policy, sample
     from stages import STAGES, stage_for
-    from worker import RUNNING, TERMINATED, Simulators
+    from worker import RUNNING, TERMINATED, Simulators, keep_awake
 
     learner = Learner(lr=args.lr)
     saves = list_saves(args.run)
@@ -125,6 +125,7 @@ def main():
     old_policies = [torch.load(p, map_location="cuda", weights_only=True)["policy"] for p in saves[:-1]]
     opponent = make_policy().to("cuda")
 
+    keep_awake()
     sims = Simulators(args.procs, args.matches, stage)
     shared, n_matches = sims.shared, sims.n_matches
     n_agents = n_matches * 2
