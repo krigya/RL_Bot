@@ -22,6 +22,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from train import DATA_DIR, list_saves
 
+# Not counted: how long each simulated match runs before goals count, in seconds. The matches all start
+# with a kickoff at the same moment, so without this a short test is mostly about opening kickoffs.
+# (Against Nexto, one bot got 60% of the goals in the first 15 seconds and 43% from then on.)
+SETTLE = 30
 NEXTO = DATA_DIR / "nexto" / "nexto-weights.npz"
 
 
@@ -39,10 +43,16 @@ def starter():
     return play
 
 
-def load_player(name: str):
+def load_save(path: Path):
     import torch
-    from coach import Coach
     from ppo import make_policy
+    policy = make_policy().to("cuda")
+    policy.load_state_dict(torch.load(path, map_location="cuda", weights_only=True)["policy"])
+    return lambda obs: policy(obs).argmax(-1)
+
+
+def load_player(name: str):
+    from coach import Coach
     if name == "starter":
         return name, starter()
     if name == "nexto":
@@ -53,9 +63,7 @@ def load_player(name: str):
     if not saves:
         sys.exit(f"No saves for '{run}'. Train it first.")
     path = min(saves, key=lambda s: abs(int(s.stem[:-1]) - float(millions))) if millions else saves[-1]
-    policy = make_policy().to("cuda")
-    policy.load_state_dict(torch.load(path, map_location="cuda", weights_only=True)["policy"])
-    return f"{run}:{path.stem}", lambda obs: policy(obs).argmax(-1)
+    return f"{run}:{path.stem}", load_save(path)
 
 
 def play(sims, a, b, minutes: float) -> tuple[int, int, float]:
@@ -68,13 +76,16 @@ def play(sims, a, b, minutes: float) -> tuple[int, int, float]:
     b_cars = torch.arange(n, device="cuda") * 2 + a_blue
     a_team = (~a_blue).cpu().numpy()
     won = lost = 0
-    steps = int(minutes * 60 * 120 / TICK_SKIP / n)
+    per_second = 120 // TICK_SKIP
+    steps, settle = int(minutes * 60 * per_second / n), SETTLE * per_second
     actions = torch.zeros(2 * n, dtype=torch.int64, device="cuda")
     with torch.no_grad():
-        for _ in range(steps):
+        for t in range(settle + steps):
             obs = torch.from_numpy(sims.obs).to("cuda")
             actions[a_cars], actions[b_cars] = a(obs[a_cars]), b(obs[b_cars])
             sims.step(actions.cpu().numpy())
+            if t < settle:
+                continue
             scored = sims.scorer >= 0
             won += int((scored & (sims.scorer == a_team)).sum())
             lost += int((scored & (sims.scorer != a_team)).sum())

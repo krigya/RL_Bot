@@ -11,8 +11,10 @@ CRITIC_LAYERS = (1024, 1024, 1024, 512)
 GAMMA = 0.993  # how far ahead it plans: rewards ~10 seconds away still matter
 LAMBDA = 0.95
 CLIP = 0.2
-ENTROPY_COEF = 0.01  # how much it's encouraged to keep trying new things
-LEARNING_RATE = 3e-4
+# How much it's encouraged to keep trying new things, and how big its learning steps are. With 0.01 and
+# 3e-4 the bot forgot what it had learned from the coach within minutes of the coaching getting weaker.
+ENTROPY_COEF = 0.001
+LEARNING_RATE = 1e-4
 EPOCHS = 2
 MINIBATCH = 50_000
 COPY_MINIBATCH = 12_500  # smaller while purely copying the coach, which can take bigger steps safely
@@ -71,12 +73,14 @@ class Learner:
         self.return_std += 0.02 * (float(returns.std()) / scale - self.return_std)
         return adv, returns
 
-    def update(self, obs, actions, old_logp, adv, returns, mine, coach_logp=None, coach_weight=0.0) -> dict:
+    def update(self, obs, actions, old_logp, adv, returns, mine, coach_logp=None, coach_weight=0.0,
+               critic_only=False) -> dict:
         """
         mine: which moments our own policy was driving. The others (played by the coach or an older
               version) are only used for copying the coach.
         coach_logp: log-probabilities the coach gives to every action, or None without a coach.
         coach_weight: 1 = only copy the coach, 0 = only learn from rewards.
+        critic_only: leave the way it plays alone and only learn how good each moment is.
         """
         adv = (adv - adv[mine].mean()) / (adv[mine].std() + 1e-8)
         if coach_logp is None:
@@ -103,6 +107,8 @@ class Learner:
                     copy_loss = (target.exp() * (target - logp_all)).sum(-1).mean()
                     match = (target.argmax(-1) == logp_all.argmax(-1)).float().mean()
                     loss = loss + coach_weight * copy_loss
+                if critic_only:
+                    loss = critic_loss
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(self.policy.parameters(), 0.5)

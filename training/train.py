@@ -5,7 +5,8 @@ Keys while it runs:  q = save and quit   s = save now   p = pause
 It always carries on from the last save, so you can stop and start whenever you like.
 
 Saves go to C:/Users/<you>/rl_training (outside OneDrive, because they change constantly).
-The in-game bot always loads the newest one from there.
+Every 100M steps it tests itself against Nexto and against its best version so far. The in-game bot
+gets the best version, which isn't always the newest.
 """
 
 import os
@@ -28,12 +29,18 @@ DATA_DIR = Path(os.environ.get("RL_DATA_DIR", Path.home() / "rl_training"))
 SAVE_EVERY = 25_000_000
 KEEP_RECENT = 5  # plus one permanent save every 250M steps
 ROLLOUT = 80  # steps per match between updates (about 5 seconds of play)
+TEST_EVERY = 100_000_000
+TEST_MINUTES = 1000  # simulated, per opponent
+WARM_UP = 3_000_000  # with --new-rewards: steps spent only learning what the new rewards are worth
 OLD_OPPONENT_SHARE = 0.15  # share of matches played against an older version
 
 # Coached runs (started with --coach): copy Nexto until COPY_UNTIL, then learn from rewards more and
-# more while the coaching fades out, and carry on without a coach from COACH_GONE.
+# more while the coaching fades to COACH_FLOOR. It never goes to zero: without a coach the bot loses its
+# finer skills faster than it learns new ones (it fell from 43% of the goals against Nexto to 11%).
 COPY_UNTIL = 75_000_000
-COACH_GONE = 600_000_000
+COACH_FADED = 300_000_000
+COACH_FLOOR = 0.1
+COACH_MATCHES = 0.2  # share of matches against the coach once the bot has stopped only copying
 
 
 def list_saves(run: str) -> list[Path]:
@@ -47,27 +54,68 @@ def save_atomic(path: Path, write):
     os.replace(tmp, path)
 
 
-def save(learner, run: str):
+def save(learner, run: str) -> Path:
     import torch
-    from ppo import to_numpy_policy
     folder = DATA_DIR / "saves" / run
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{round(learner.steps / 1e6)}M.pt"
     save_atomic(path, lambda p: torch.save(learner.state(), p))
-    live = DATA_DIR / ("policy.npz" if run == "main" else f"policy-{run}.npz")
-    save_atomic(live, lambda p: np.savez(p, **to_numpy_policy(learner.policy.state_dict(), learner.steps)))
     for old in list_saves(run)[:-KEEP_RECENT]:
         if int(old.stem[:-1]) % 250 >= SAVE_EVERY // 1_000_000:
             old.unlink()
-    print(f"Saved {path.name}. The in-game bot will use it next match.", flush=True)
+    print(f"Saved {path.name}.", flush=True)
+    return path
+
+
+def test(path: Path, run: str, threads: int):
+    """
+    Plays a save against Nexto and the best version so far. If it's better, it becomes the best version
+    and the in-game bot will use it. Without this, a run that goes wrong would replace a good bot.
+    """
+    import json
+    import torch
+    from evaluate import NEXTO, load_player, load_save, play
+    from ppo import to_numpy_policy
+    from worker import make_simulators
+    best_path, info_path = path.with_name("best.pt"), path.with_name("best.json")
+    best = json.loads(info_path.read_text()) if best_path.exists() and info_path.exists() else None
+
+    def share(opponent) -> float:
+        sims = make_simulators(480, threads, 0, starts={"varied_kickoff": 1})
+        try:
+            won, lost, _ = play(sims, load_save(path), opponent, TEST_MINUTES)
+        finally:
+            sims.close()
+        return won / max(1, won + lost)
+
+    result = dict(save=path.stem, vs_nexto=share(load_player("nexto")[1]) if NEXTO.exists() else 0.5)
+    text = f"Test: {path.stem} scores {100 * result['vs_nexto']:.0f}% of the goals against Nexto"
+    better = True
+    if best:
+        vs_best = share(load_save(best_path))
+        text += f" and {100 * vs_best:.0f}% against {best['save']}, the best so far"
+        # Both count, so that beating only its older self or only Nexto isn't enough
+        better = vs_best + result["vs_nexto"] - best["vs_nexto"] > 0.5
+    if better:
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        save_atomic(best_path, lambda p: torch.save(state, p))
+        info_path.write_text(json.dumps(result))
+        live = DATA_DIR / ("policy.npz" if run == "main" else f"policy-{run}.npz")
+        save_atomic(live, lambda p: np.savez(p, **to_numpy_policy(state["policy"], state["steps"])))
+        text += ". New best! The in-game bot will use it next match."
+    else:
+        text += f". The in-game bot stays on {best['save']}."
+    print(text, flush=True)
+    with open(DATA_DIR / "saves" / f"{run}-tests.txt", "a") as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M')}  {text}\n")
 
 
 def coaching(steps: int) -> tuple[float, float]:
     """How much to copy the coach (1 = only copy), and the share of matches played against it."""
     if steps < COPY_UNTIL:
         return 1.0, 0.5
-    fade = max(0.0, (COACH_GONE - steps) / (COACH_GONE - COPY_UNTIL))
-    return 0.5 * fade, 0.1 + 0.2 * fade  # it stays around as an opponent
+    fade = max(0.0, (COACH_FADED - steps) / (COACH_FADED - COPY_UNTIL))
+    return COACH_FLOOR + (0.5 - COACH_FLOOR) * fade, COACH_MATCHES
 
 
 def key_pressed() -> str:
@@ -98,8 +146,11 @@ def main():
     parser.add_argument("--threads", type=int, default=16, help="CPU threads (lower = PC stays usable)")
     parser.add_argument("--matches", type=int, default=960, help="matches played at the same time")
     parser.add_argument("--coach", action="store_true", help="start a new run that is coached by Nexto")
-    parser.add_argument("--lr", type=float, default=3e-4, help="learning rate")
+    parser.add_argument("--lr", type=float, default=1e-4, help="learning rate")
     parser.add_argument("--steps", type=float, help="stop after this many million more steps")
+    parser.add_argument("--new-rewards", action="store_true",
+                        help="use this once after changing rewards: it learns what they're worth before it changes "
+                             "how it plays")
     args = parser.parse_args()
 
     import torch
@@ -148,6 +199,8 @@ def main():
                    scorer=np.zeros((ROLLOUT, n_matches), dtype=np.int8))
     drivers = {}
     last_save, score = learner.steps, dict(old=[0, 0], coach=[0, 0])
+    last_test = learner.steps
+    warm_until = learner.steps + (WARM_UP if args.new_rewards else 0)
 
     try:
         while learner.steps < stop_at:
@@ -237,7 +290,8 @@ def main():
             if coach_weight > 0:
                 coach_logp = torch.cat([torch.log_softmax(coach(o), -1) for o in flat(buf_obs).split(20_000)])
             result = learner.update(flat(buf_obs), flat(buf_act), flat(buf_logp), flat(adv), flat(returns),
-                                    flat(mine), coach_logp, coach_weight)
+                                    flat(mine), coach_logp, coach_weight,
+                                    critic_only=learner.steps < warm_until)
             new_steps = int(mine.sum())
             learner.steps += new_steps
             end = time.perf_counter()
@@ -282,7 +336,10 @@ def main():
                 while key_pressed() != "p":
                     time.sleep(0.2)
             if key in ("s", "q") or learner.steps - last_save >= SAVE_EVERY or learner.steps >= stop_at:
-                save(learner, args.run)
+                path = save(learner, args.run)
+                if learner.steps - last_test >= TEST_EVERY or (learner.steps >= stop_at and key != "q"):
+                    test(path, args.run, args.threads)
+                    last_test = learner.steps
                 old_policies.append({k: v.clone() for k, v in learner.policy.state_dict().items()})
                 old_policies = old_policies[-20:]
                 last_save, score = learner.steps, dict(old=[0, 0], coach=[0, 0])

@@ -9,7 +9,7 @@ from rlbot.managers import Bot
 from rl.obs import CAR_STATE_SIZE, MAX_FLIP_TIME, PAD_LOCATIONS, TICK_SKIP, build_obs, car_state
 from rl.policy import Policy
 
-# The newest trained brain. training/train.py updates this file every time it saves.
+# The best trained brain so far. training/train.py updates this file when a newer one beats it.
 POLICY_PATH = Path(os.environ.get("RL_POLICY", Path.home() / "rl_training" / "policy.npz"))
 
 NO_INPUT = np.zeros(8, dtype=np.float32)
