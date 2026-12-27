@@ -30,6 +30,11 @@ KEEP_RECENT = 5  # plus one permanent save every 250M steps
 ROLLOUT = 160  # steps per match between updates (about 10 seconds of play)
 OLD_OPPONENT_SHARE = 0.15  # share of matches played against an older version
 
+# Coached runs (started with --coach): copy Nexto until COPY_UNTIL, then learn from rewards more and
+# more while the coaching fades out, and carry on without a coach from COACH_GONE.
+COPY_UNTIL = 75_000_000
+COACH_GONE = 600_000_000
+
 
 def list_saves(run: str) -> list[Path]:
     """Oldest first. The file name is the number of steps in millions."""
@@ -55,6 +60,14 @@ def save(learner, run: str):
         if int(old.stem[:-1]) % 250 >= SAVE_EVERY // 1_000_000:
             old.unlink()
     print(f"Saved {path.name}. The in-game bot will use it next match.", flush=True)
+
+
+def coaching(steps: int) -> tuple[float, float]:
+    """How much to copy the coach (1 = only copy), and the share of matches played against it."""
+    if steps < COPY_UNTIL:
+        return 1.0, 0.5
+    fade = max(0.0, (COACH_GONE - steps) / (COACH_GONE - COPY_UNTIL))
+    return 0.5 * fade, 0.1 + 0.2 * fade  # it stays around as an opponent
 
 
 def key_pressed() -> str:
@@ -84,11 +97,13 @@ def main():
     parser.add_argument("--run", default="main", help="name of the training run")
     parser.add_argument("--procs", type=int, default=20, help="simulator processes (lower = PC stays usable)")
     parser.add_argument("--matches", type=int, default=24, help="matches per process")
+    parser.add_argument("--coach", action="store_true", help="start a new run that is coached by Nexto")
     parser.add_argument("--lr", type=float, default=3e-4, help="learning rate")
     parser.add_argument("--steps", type=float, help="stop after this many million more steps")
     args = parser.parse_args()
 
     import torch
+    from coach import Coach
     from ppo import Learner, make_policy, sample
     from stages import STAGES, stage_for
     from worker import RUNNING, TERMINATED, Simulators
@@ -97,8 +112,13 @@ def main():
     saves = list_saves(args.run)
     if saves:
         learner.load(torch.load(saves[-1], map_location="cuda", weights_only=True))
+    elif args.coach:
+        learner.coached = True
+    coach = Coach(DATA_DIR / "nexto" / "nexto-weights.npz") if learner.coached else None
+    # A coached bot skips the basics: it learns those from the coach
+    pick_stage = lambda: max(stage_for(learner.steps), 1 if coach else 0)
     stop_at = learner.steps + args.steps * 1e6 if args.steps else float("inf")
-    stage = stage_for(learner.steps)
+    stage = pick_stage()
     print(f"{learner.steps / 1e6:.0f}M steps so far, stage {STAGES[stage]['name']}. Starting simulators...", flush=True)
 
     # Older versions of itself to play against
@@ -108,11 +128,13 @@ def main():
     sims = Simulators(args.procs, args.matches, stage)
     shared, n_matches = sims.shared, sims.n_matches
     n_agents = n_matches * 2
-    # In these matches one car (blue and orange alternating) is driven by an older version.
-    n_old = int(n_matches * OLD_OPPONENT_SHARE)
-    old_match = np.linspace(0, n_matches - 1, n_old).astype(int)
-    old_agents = old_match * 2 + np.arange(n_old) % 2
-    old_agents_gpu = torch.as_tensor(old_agents, device="cuda")
+    guest_order = np.random.default_rng(0).permutation(n_matches)
+
+    def guest_cars(first: float, share: float):
+        """One car in some of the matches, half of them blue. They're driven by the coach or an old version."""
+        matches = guest_order[int(first * n_matches):int((first + share) * n_matches)]
+        cars = matches * 2 + np.arange(len(matches)) % 2
+        return matches, cars, torch.as_tensor(cars, device="cuda")
 
     log_path = DATA_DIR / "saves" / f"{args.run}.csv"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -121,14 +143,18 @@ def main():
     buf_obs = torch.zeros((*shape, shared.obs.shape[1]), device="cuda")
     buf_act = torch.zeros(shape, dtype=torch.int64, device="cuda")
     buf_logp, buf_val, buf_next, buf_rew, buf_end, buf_cut = (torch.zeros(shape, device="cuda") for _ in range(6))
-    last_save, wins, losses = learner.steps, 0, 0
+    last_save, score = learner.steps, dict(old=[0, 0], coach=[0, 0])
 
     try:
         while learner.steps < stop_at:
             start = time.perf_counter()
-            use_old = bool(old_policies)
-            if use_old:
+            guests = []  # (name, policy, matches, cars, cars on the GPU)
+            coach_weight, coach_share = coaching(learner.steps) if coach else (0.0, 0.0)
+            if coach:
+                guests.append(("coach", coach, *guest_cars(0, coach_share)))
+            if old_policies and coach_weight < 1:
                 opponent.load_state_dict(random.choice(old_policies))
+                guests.append(("old", opponent, *guest_cars(coach_share, OLD_OPPONENT_SHARE)))
             metrics = np.zeros(shared.metrics.shape[1])
             final_obs, final_at = [], []
 
@@ -137,8 +163,8 @@ def main():
                 obs = gpu(shared.obs)
                 for t in range(ROLLOUT):
                     logits = learner.policy(obs)
-                    if use_old:
-                        logits[old_agents_gpu] = opponent(obs[old_agents_gpu])
+                    for _, driver, _, _, cars in guests:
+                        logits[cars] = driver(obs[cars])
                     actions, logp = sample(logits)
                     buf_obs[t], buf_act[t], buf_logp[t] = obs, actions, logp
                     sims.step(actions.cpu().numpy())
@@ -152,10 +178,10 @@ def main():
                         final_obs.append(shared.final_obs[finished])
                         final_at.append(t * n_agents + finished)
                     metrics += shared.metrics.sum(0)
-                    if use_old:
-                        scorer = shared.scorer[old_match]
-                        wins += int(((scorer >= 0) & (scorer != old_agents % 2)).sum())
-                        losses += int(((scorer >= 0) & (scorer == old_agents % 2)).sum())
+                    for name, _, matches, cars, _ in guests:
+                        scorer = shared.scorer[matches]
+                        score[name][0] += int(((scorer >= 0) & (scorer != cars % 2)).sum())
+                        score[name][1] += int(((scorer >= 0) & (scorer == cars % 2)).sum())
                     obs = gpu(shared.obs)
                 # How good each moment was, and how good the moment after it was
                 for t in range(0, ROLLOUT, 40):
@@ -173,28 +199,41 @@ def main():
                 adv, returns = learner.advantages(buf_rew, buf_val, buf_next, buf_cut)
             played = time.perf_counter()
 
-            # 2. Learn, leaving out the cars driven by an older version
-            keep = torch.ones(n_agents, dtype=torch.bool, device="cuda")
-            if use_old:
-                keep[old_agents_gpu] = False
-            pick = lambda x: x[:, keep].flatten(0, 1)
-            result = learner.update(pick(buf_obs), pick(buf_act), pick(buf_logp), pick(adv), pick(returns))
-            learner.steps += ROLLOUT * int(keep.sum())
+            # 2. Learn. Rewards only teach it about the cars it was driving itself.
+            mine = torch.ones(shape, dtype=torch.bool, device="cuda")
+            for *_, cars in guests:
+                mine[:, cars] = False
+            flat = lambda x: x.flatten(0, 1)
+            coach_logp = None
+            if coach_weight > 0:
+                coach_logp = torch.cat([torch.log_softmax(coach(o), -1) for o in flat(buf_obs).split(20_000)])
+            result = learner.update(flat(buf_obs), flat(buf_act), flat(buf_logp), flat(adv), flat(returns),
+                                    flat(mine), coach_logp, coach_weight)
+            new_steps = int(mine.sum())
+            learner.steps += new_steps
             end = time.perf_counter()
 
             # 3. Report
             s = summarise(metrics, ROLLOUT * n_matches)
-            row = dict(steps=learner.steps, steps_per_sec=ROLLOUT * int(keep.sum()) / (end - start),
+            row = dict(steps=learner.steps, steps_per_sec=new_steps / (end - start),
                        play_time=played - start, learn_time=end - played,
-                       reward=float(buf_rew.mean()), **result, **s, wins_vs_old=wins, losses_vs_old=losses)
+                       reward=float(buf_rew.mean()), **result, **s, coach_weight=coach_weight,
+                       **{f"{r}_vs_{who}": score[who][i] for who in score for i, r in enumerate(("wins", "losses"))})
+            columns = ["time", "stage", *row]
+            if log_path.exists():
+                with open(log_path) as f:
+                    same_columns = f.readline().strip() == ",".join(columns)
+                if not same_columns:  # written by an older version of this script
+                    log_path.replace(log_path.with_name(f"{args.run}-before-{int(learner.steps / 1e6)}M.csv"))
             is_new = not log_path.exists()
             with open(log_path, "a", newline="") as f:
                 writer = csv.writer(f)
                 if is_new:
-                    writer.writerow(["time", "stage", *row])
+                    writer.writerow(columns)
                 writer.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), STAGES[stage]["name"],
                                  *(round(float(v), 5) for v in row.values())])
-            versus = f" | vs old {wins}-{losses}" if wins + losses else ""
+            versus = f" | same choice as coach {100 * result['coach_match']:.0f}%" if coach_weight else ""
+            versus += "".join(f" | vs {who} {w}-{l}" for who, (w, l) in score.items() if w + l)
             print(f"[{STAGES[stage]['name']}] {learner.steps / 1e6:7.1f}M | {row['steps_per_sec'] / 1000:3.0f}k/s"
                   f" | touches/min {s['touches_per_min']:4.1f} ({s['air_touch_pct']:2.0f}% air)"
                   f" | goals/hr {s['goals_per_hour']:4.0f} ({s['air_goal_pct']:2.0f}% air)"
@@ -204,8 +243,8 @@ def main():
                 raise RuntimeError("Training blew up (NaN). Nothing was saved; restart to go back to the last save.")
 
             # 4. Save, change stage, keys
-            if stage_for(learner.steps) != stage:
-                stage = stage_for(learner.steps)
+            if pick_stage() != stage:
+                stage = pick_stage()
                 shared.stage[0] = stage
                 print(f"=== New stage: {STAGES[stage]['name']} ===", flush=True)
             key = key_pressed()
@@ -217,7 +256,7 @@ def main():
                 save(learner, args.run)
                 old_policies.append({k: v.clone() for k, v in learner.policy.state_dict().items()})
                 old_policies = old_policies[-20:]
-                last_save, wins, losses = learner.steps, 0, 0
+                last_save, score = learner.steps, dict(old=[0, 0], coach=[0, 0])
             if key == "q":
                 break
     except KeyboardInterrupt:

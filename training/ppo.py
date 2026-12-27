@@ -15,6 +15,7 @@ ENTROPY_COEF = 0.01  # how much it's encouraged to keep trying new things
 LEARNING_RATE = 3e-4
 EPOCHS = 2
 MINIBATCH = 50_000
+COPY_MINIBATCH = 12_500  # smaller while purely copying the coach, which can take bigger steps safely
 
 
 def make_net(layers: tuple, n_out: int) -> nn.Sequential:
@@ -50,6 +51,7 @@ class Learner:
             list(self.policy.parameters()) + list(self.critic.parameters()), lr=lr, fused=True)
         self.steps = 0
         self.return_std = 1.0
+        self.coached = False
 
     @torch.no_grad()
     def advantages(self, rewards, values, next_values, cut):
@@ -69,21 +71,38 @@ class Learner:
         self.return_std += 0.02 * (float(returns.std()) / scale - self.return_std)
         return adv, returns
 
-    def update(self, obs, actions, old_logp, adv, returns) -> dict:
-        n = len(obs)
-        adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+    def update(self, obs, actions, old_logp, adv, returns, mine, coach_logp=None, coach_weight=0.0) -> dict:
+        """
+        mine: which moments our own policy was driving. The others (played by the coach or an older
+              version) are only used for copying the coach.
+        coach_logp: log-probabilities the coach gives to every action, or None without a coach.
+        coach_weight: 1 = only copy the coach, 0 = only learn from rewards.
+        """
+        adv = (adv - adv[mine].mean()) / (adv[mine].std() + 1e-8)
+        if coach_logp is None:
+            coach_weight, use = 0.0, mine.nonzero().squeeze(-1)
+        else:
+            use = torch.arange(len(obs), device=self.device)
+        size = COPY_MINIBATCH if coach_weight == 1 else MINIBATCH
         stats = []
         for _ in range(EPOCHS):
-            order = torch.randperm(n, device=self.device)
-            for idx in order.chunk(max(1, round(n / MINIBATCH))):
+            order = use[torch.randperm(len(use), device=self.device)]
+            for idx in order.chunk(max(1, round(len(use) / size))):
+                own = mine[idx]
                 logp_all = torch.log_softmax(self.policy(obs[idx]), -1)
-                logp = logp_all.gather(-1, actions[idx, None]).squeeze(-1)
-                entropy = -(logp_all.exp() * logp_all).sum(-1).mean()
-                ratio = (logp - old_logp[idx]).exp()
-                a = adv[idx]
+                logp = logp_all.gather(-1, actions[idx, None]).squeeze(-1)[own]
+                entropy = -(logp_all.exp() * logp_all).sum(-1)[own].mean()
+                ratio = (logp - old_logp[idx][own]).exp()
+                a = adv[idx][own]
                 policy_loss = -torch.min(ratio * a, ratio.clamp(1 - CLIP, 1 + CLIP) * a).mean()
-                critic_loss = nn.functional.mse_loss(self.critic(obs[idx]).squeeze(-1), returns[idx])
-                loss = policy_loss - ENTROPY_COEF * entropy + critic_loss
+                critic_loss = nn.functional.mse_loss(self.critic(obs[idx][own]).squeeze(-1), returns[idx][own])
+                loss = (1 - coach_weight) * (policy_loss - ENTROPY_COEF * entropy) + critic_loss
+                copy_loss = match = torch.zeros((), device=self.device)
+                if coach_logp is not None:
+                    target = coach_logp[idx]
+                    copy_loss = (target.exp() * (target - logp_all)).sum(-1).mean()
+                    match = (target.argmax(-1) == logp_all.argmax(-1)).float().mean()
+                    loss = loss + coach_weight * copy_loss
                 self.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(self.policy.parameters(), 0.5)
@@ -92,13 +111,14 @@ class Learner:
                 with torch.no_grad():
                     kl = (ratio - 1 - ratio.log()).mean()
                     clipped = ((ratio - 1).abs() > CLIP).float().mean()
-                stats.append(torch.stack([entropy.detach(), critic_loss.detach(), kl, clipped]))
-        entropy, critic_loss, kl, clipped = torch.stack(stats).mean(0).tolist()
-        return dict(entropy=entropy, critic_loss=critic_loss, kl=kl, clip=clipped)
+                stats.append(torch.stack([x.detach() for x in (entropy, critic_loss, kl, clipped, copy_loss, match)]))
+        names = ("entropy", "critic_loss", "kl", "clip", "copy_loss", "coach_match")
+        return dict(zip(names, torch.stack(stats).mean(0).tolist()))
 
     def state(self) -> dict:
         return dict(policy=self.policy.state_dict(), critic=self.critic.state_dict(),
-                    optimizer=self.optimizer.state_dict(), steps=self.steps, return_std=self.return_std)
+                    optimizer=self.optimizer.state_dict(), steps=self.steps, return_std=self.return_std,
+                    coached=self.coached)
 
     def load(self, state: dict):
         self.policy.load_state_dict(state["policy"])
@@ -107,6 +127,7 @@ class Learner:
         for group in self.optimizer.param_groups:
             group["lr"] = self.lr  # the current setting, not the saved one
         self.steps, self.return_std = state["steps"], state["return_std"]
+        self.coached = state.get("coached", False)
 
 
 def to_numpy_policy(policy_state: dict, steps: int) -> dict:
