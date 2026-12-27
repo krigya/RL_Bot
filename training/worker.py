@@ -7,6 +7,7 @@ import signal
 import sys
 import time
 from multiprocessing.shared_memory import SharedMemory
+from pathlib import Path
 
 import numpy as np
 
@@ -16,6 +17,7 @@ from rl.obs import OBS_SIZE
 
 # Car i in the shared arrays is in match i // 2, on team i % 2 (0 = blue)
 RUNNING, TERMINATED, TRUNCATED = 0, 1, 2
+FAST_LIBRARY = Path.home() / "rl_training" / "fastsim.dll"
 
 
 class SharedArrays:
@@ -131,8 +133,25 @@ class Simulators:
         for p in self.procs:
             p.start()
         self.wait()
+        for name in ("obs", "final_obs", "rewards", "done", "scorer", "metrics", "actions"):
+            setattr(self, name, getattr(self.shared, name))
+        self.groups = 1
 
-    def wait(self):
+    # The same interface as FastSimulators in fastsim/, but everything is one group of matches
+    def cars(self, group: int) -> slice:
+        return slice(0, 2 * self.n_matches)
+
+    def set_stage(self, stage: int):
+        self.shared.stage[0] = stage
+
+    def refresh_starts(self):
+        pass
+
+    def begin(self, group: int = 0):
+        for g in self.go:
+            g.release()
+
+    def wait(self, group: int = 0):
         for _ in self.procs:
             while not self.done.acquire(timeout=20):
                 dead = [p.pid for p in self.procs if not p.is_alive()]
@@ -140,12 +159,13 @@ class Simulators:
                     raise RuntimeError(f"Simulator process crashed (see the error above): {dead}")
 
     def step(self, actions: np.ndarray):
-        self.shared.actions[:] = actions
-        for g in self.go:
-            g.release()
+        self.actions[:] = actions
+        self.begin()
         self.wait()
 
     def close(self):
+        for name in ("obs", "final_obs", "rewards", "done", "scorer", "metrics", "actions"):
+            delattr(self, name)
         self.shared.stage[0] = -1
         for g in self.go:
             g.release()
@@ -155,3 +175,13 @@ class Simulators:
                 p.terminate()
         self.shared.shm.close()
         self.shared.shm.unlink()
+
+
+def make_simulators(n_matches: int, threads: int, stage: int, starts: dict | None = None, groups: int = 1):
+    """The fast simulator if it has been built (see fastsim/build.py), otherwise the Python one."""
+    if FAST_LIBRARY.exists():
+        from fastsim import FastSimulators
+        run_at_full_speed()
+        return FastSimulators(FAST_LIBRARY, n_matches, threads, stage, starts, groups)
+    print("fastsim.dll not found, using the slower simulator. See training/fastsim/build.py.", flush=True)
+    return Simulators(threads, max(1, n_matches // threads), stage, starts)

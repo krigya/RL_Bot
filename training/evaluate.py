@@ -62,7 +62,7 @@ def play(sims, a, b, minutes: float) -> tuple[int, int, float]:
     """Goals for a, goals for b, and simulated minutes. Player a is blue in half of the matches."""
     import torch
     from rl.obs import TICK_SKIP
-    shared, n = sims.shared, sims.n_matches
+    n = sims.n_matches
     a_blue = torch.arange(n, device="cuda") % 2 == 0
     a_cars = torch.arange(n, device="cuda") * 2 + (~a_blue)
     b_cars = torch.arange(n, device="cuda") * 2 + a_blue
@@ -72,12 +72,12 @@ def play(sims, a, b, minutes: float) -> tuple[int, int, float]:
     actions = torch.zeros(2 * n, dtype=torch.int64, device="cuda")
     with torch.no_grad():
         for _ in range(steps):
-            obs = torch.from_numpy(shared.obs).to("cuda")
+            obs = torch.from_numpy(sims.obs).to("cuda")
             actions[a_cars], actions[b_cars] = a(obs[a_cars]), b(obs[b_cars])
             sims.step(actions.cpu().numpy())
-            scored = shared.scorer >= 0
-            won += int((scored & (shared.scorer == a_team)).sum())
-            lost += int((scored & (shared.scorer != a_team)).sum())
+            scored = sims.scorer >= 0
+            won += int((scored & (sims.scorer == a_team)).sum())
+            lost += int((scored & (sims.scorer != a_team)).sum())
     return won, lost, steps * n * TICK_SKIP / 120 / 60
 
 
@@ -88,7 +88,7 @@ def main():
     parser.add_argument("--procs", type=int, default=20)
     args = parser.parse_args()
 
-    from worker import Simulators
+    from worker import make_simulators
     players = args.players or ["main"]
     if len(players) == 1:
         run = players[0].partition(":")[0]
@@ -98,7 +98,7 @@ def main():
             players.append(f"{run}:{saves[0].stem[:-1]}")
     (name_a, a), *others = [load_player(p) for p in players]
     for name_b, b in others:
-        sims = Simulators(args.procs, 24, 0, starts={"varied_kickoff": 1})
+        sims = make_simulators(480, args.procs, 0, starts={"varied_kickoff": 1})
         try:
             won, lost, minutes = play(sims, a, b, args.minutes)
         finally:

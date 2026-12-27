@@ -27,7 +27,7 @@ import numpy as np
 DATA_DIR = Path(os.environ.get("RL_DATA_DIR", Path.home() / "rl_training"))
 SAVE_EVERY = 25_000_000
 KEEP_RECENT = 5  # plus one permanent save every 250M steps
-ROLLOUT = 160  # steps per match between updates (about 10 seconds of play)
+ROLLOUT = 80  # steps per match between updates (about 5 seconds of play)
 OLD_OPPONENT_SHARE = 0.15  # share of matches played against an older version
 
 # Coached runs (started with --coach): copy Nexto until COPY_UNTIL, then learn from rewards more and
@@ -95,8 +95,8 @@ def summarise(metrics: np.ndarray, n_steps: int) -> dict:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--run", default="main", help="name of the training run")
-    parser.add_argument("--procs", type=int, default=20, help="simulator processes (lower = PC stays usable)")
-    parser.add_argument("--matches", type=int, default=24, help="matches per process")
+    parser.add_argument("--threads", type=int, default=20, help="CPU threads (lower = PC stays usable)")
+    parser.add_argument("--matches", type=int, default=960, help="matches played at the same time")
     parser.add_argument("--coach", action="store_true", help="start a new run that is coached by Nexto")
     parser.add_argument("--lr", type=float, default=3e-4, help="learning rate")
     parser.add_argument("--steps", type=float, help="stop after this many million more steps")
@@ -106,7 +106,7 @@ def main():
     from coach import Coach
     from ppo import Learner, make_policy, sample
     from stages import STAGES, stage_for
-    from worker import RUNNING, TERMINATED, Simulators, keep_awake
+    from worker import RUNNING, TERMINATED, keep_awake, make_simulators
 
     learner = Learner(lr=args.lr)
     saves = list_saves(args.run)
@@ -126,8 +126,8 @@ def main():
     opponent = make_policy().to("cuda")
 
     keep_awake()
-    sims = Simulators(args.procs, args.matches, stage)
-    shared, n_matches = sims.shared, sims.n_matches
+    sims = make_simulators(args.matches, args.threads, stage, groups=2)
+    n_matches = sims.n_matches
     n_agents = n_matches * 2
     guest_order = np.random.default_rng(0).permutation(n_matches)
 
@@ -141,9 +141,12 @@ def main():
     log_path.parent.mkdir(parents=True, exist_ok=True)
     gpu = lambda x: torch.from_numpy(x).to("cuda")
     shape = (ROLLOUT, n_agents)
-    buf_obs = torch.zeros((*shape, shared.obs.shape[1]), device="cuda")
+    buf_obs = torch.zeros((*shape, sims.obs.shape[1]), device="cuda")
     buf_act = torch.zeros(shape, dtype=torch.int64, device="cuda")
     buf_logp, buf_val, buf_next, buf_rew, buf_end, buf_cut = (torch.zeros(shape, device="cuda") for _ in range(6))
+    results = dict(rewards=np.zeros(shape, dtype=np.float32), done=np.zeros(shape, dtype=np.int8),
+                   scorer=np.zeros((ROLLOUT, n_matches), dtype=np.int8))
+    drivers = {}
     last_save, score = learner.steps, dict(old=[0, 0], coach=[0, 0])
 
     try:
@@ -156,34 +159,59 @@ def main():
             if old_policies and coach_weight < 1:
                 opponent.load_state_dict(random.choice(old_policies))
                 guests.append(("old", opponent, *guest_cars(coach_share, OLD_OPPONENT_SHARE)))
-            metrics = np.zeros(shared.metrics.shape[1])
+            metrics = np.zeros(sims.metrics.shape[1])
             final_obs, final_at = [], []
 
-            # 1. Play
-            with torch.no_grad():
-                obs = gpu(shared.obs)
-                for t in range(ROLLOUT):
-                    logits = learner.policy(obs)
-                    for _, driver, _, _, cars in guests:
-                        logits[cars] = driver(obs[cars])
-                    actions, logp = sample(logits)
-                    buf_obs[t], buf_act[t], buf_logp[t] = obs, actions, logp
-                    sims.step(actions.cpu().numpy())
+            # 1. Play. The matches are split into groups: while the CPU simulates one, the GPU picks
+            #    actions for the other.
+            for g in range(sims.groups):
+                cars = sims.cars(g)
+                inside = [(m >= cars.start // 2) & (m < cars.stop // 2) for _, _, m, _, _ in guests]
+                drivers[g] = [(driver, on_gpu[torch.as_tensor(k, device="cuda")] - cars.start)
+                              for (_, driver, _, _, on_gpu), k in zip(guests, inside)]
 
-                    buf_rew[t] = gpu(shared.rewards)
-                    done = shared.done.copy()
-                    buf_end[t] = gpu((done == TERMINATED).astype(np.float32))
-                    buf_cut[t] = gpu((done != RUNNING).astype(np.float32))
-                    finished = np.flatnonzero(done)
-                    if len(finished):  # these have already been reset, so keep how they ended
-                        final_obs.append(shared.final_obs[finished])
-                        final_at.append(t * n_agents + finished)
-                    metrics += shared.metrics.sum(0)
-                    for name, _, matches, cars, _ in guests:
-                        scorer = shared.scorer[matches]
-                        score[name][0] += int(((scorer >= 0) & (scorer != cars % 2)).sum())
-                        score[name][1] += int(((scorer >= 0) & (scorer == cars % 2)).sum())
-                    obs = gpu(shared.obs)
+            def choose(t, g):
+                cars = sims.cars(g)
+                obs = gpu(sims.obs[cars])
+                logits = learner.policy(obs)
+                for driver, theirs in drivers[g]:
+                    logits[theirs] = driver(obs[theirs])
+                actions, logp = sample(logits)
+                buf_obs[t, cars], buf_act[t, cars], buf_logp[t, cars] = obs, actions, logp
+                sims.actions[cars] = actions.cpu().numpy()
+
+            def record(t, g):
+                nonlocal metrics
+                cars = sims.cars(g)
+                matches = slice(cars.start // 2, cars.stop // 2)
+                results["rewards"][t, cars], results["done"][t, cars] = sims.rewards[cars], sims.done[cars]
+                results["scorer"][t, matches] = sims.scorer[matches]
+                metrics += sims.metrics[matches].sum(0)
+                finished = cars.start + np.flatnonzero(sims.done[cars])
+                if len(finished):  # these have already been reset, so keep how they ended
+                    final_obs.append(sims.final_obs[finished])
+                    final_at.append(t * n_agents + finished)
+
+            with torch.no_grad():
+                for t in range(ROLLOUT):
+                    for g in range(sims.groups):
+                        if t:
+                            sims.wait(g)
+                            record(t - 1, g)
+                        choose(t, g)
+                        sims.begin(g)
+                for g in range(sims.groups):
+                    sims.wait(g)
+                    record(ROLLOUT - 1, g)
+                obs = gpu(sims.obs)
+                sims.refresh_starts()
+                buf_rew[:] = gpu(results["rewards"])
+                buf_end[:] = gpu(results["done"] == TERMINATED).float()
+                buf_cut[:] = gpu(results["done"] != RUNNING).float()
+                for name, _, matches, cars, _ in guests:
+                    scorer = results["scorer"][:, matches]
+                    score[name][0] += int(((scorer >= 0) & (scorer != cars % 2)).sum())
+                    score[name][1] += int(((scorer >= 0) & (scorer == cars % 2)).sum())
                 # How good each moment was, and how good the moment after it was
                 for t in range(0, ROLLOUT, 40):
                     buf_val[t:t + 40] = learner.critic(buf_obs[t:t + 40]).squeeze(-1)
@@ -246,7 +274,7 @@ def main():
             # 4. Save, change stage, keys
             if pick_stage() != stage:
                 stage = pick_stage()
-                shared.stage[0] = stage
+                sims.set_stage(stage)
                 print(f"=== New stage: {STAGES[stage]['name']} ===", flush=True)
             key = key_pressed()
             if key == "p":
