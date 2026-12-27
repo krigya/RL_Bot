@@ -26,7 +26,7 @@ STAGES = [
     dict(
         # Learn to actually play: score, defend, manage boost, start going up for the ball.
         name="2-game",
-        until=1_000_000_000,
+        until=3_000_000_000,
         rewards=dict(
             strong_touch=60, speed_to_ball=3, face_ball=0.25, in_air=0.25,
             ball_to_goal=2, goal=200, concede=200, boost_pickup=10, boost_keep=0.2,
