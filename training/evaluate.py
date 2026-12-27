@@ -17,6 +17,8 @@ import argparse
 import sys
 from pathlib import Path
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
@@ -45,9 +47,9 @@ def starter():
 
 def load_save(path: Path):
     import torch
-    from ppo import make_policy
+    from ppo import make_policy, playing_policy
     policy = make_policy().to("cuda")
-    policy.load_state_dict(torch.load(path, map_location="cuda", weights_only=True)["policy"])
+    policy.load_state_dict(playing_policy(torch.load(path, map_location="cuda", weights_only=True)))
     return lambda obs: policy(obs).argmax(-1)
 
 
@@ -66,9 +68,13 @@ def load_player(name: str):
     return f"{run}:{path.stem}", load_save(path)
 
 
-def play(sims, a, b, minutes: float) -> tuple[int, int, float]:
-    """Goals for a, goals for b, and simulated minutes. Player a is blue in half of the matches."""
+def play(sims, a, b, minutes: float, fast_kickoffs=(True, True)) -> tuple[int, int, float]:
+    """
+    Goals for a, goals for b, and simulated minutes. Player a is blue in half of the matches.
+    fast_kickoffs: whether a and b use the fixed kickoffs from rl/kickoff.py, like they do in the real game.
+    """
     import torch
+    from rl.kickoff import Kickoffs
     from rl.obs import TICK_SKIP
     n = sims.n_matches
     a_blue = torch.arange(n, device="cuda") % 2 == 0
@@ -76,6 +82,10 @@ def play(sims, a, b, minutes: float) -> tuple[int, int, float]:
     b_cars = torch.arange(n, device="cuda") * 2 + a_blue
     a_team = (~a_blue).cpu().numpy()
     won = lost = 0
+    kickoffs = Kickoffs(2 * n)
+    fast = np.empty(2 * n, dtype=bool)
+    fast[a_cars.cpu().numpy()], fast[b_cars.cpu().numpy()] = fast_kickoffs
+    fast = np.flatnonzero(fast)
     per_second = 120 // TICK_SKIP
     steps, settle = int(minutes * 60 * per_second / n), SETTLE * per_second
     actions = torch.zeros(2 * n, dtype=torch.int64, device="cuda")
@@ -83,7 +93,11 @@ def play(sims, a, b, minutes: float) -> tuple[int, int, float]:
         for t in range(settle + steps):
             obs = torch.from_numpy(sims.obs).to("cuda")
             actions[a_cars], actions[b_cars] = a(obs[a_cars]), b(obs[b_cars])
-            sims.step(actions.cpu().numpy())
+            pressed = actions.cpu().numpy()
+            theirs = pressed[fast]
+            kickoffs.drive(sims.obs[fast], theirs, fast)
+            pressed[fast] = theirs
+            sims.step(pressed)
             if t < settle:
                 continue
             scored = sims.scorer >= 0

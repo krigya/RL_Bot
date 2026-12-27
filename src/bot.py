@@ -6,6 +6,7 @@ import numpy as np
 from rlbot.flat import AirState, ControllerState, GamePacket, MatchPhase, PlayerInfo
 from rlbot.managers import Bot
 
+from rl.kickoff import Kickoffs
 from rl.obs import CAR_STATE_SIZE, MAX_FLIP_TIME, PAD_LOCATIONS, TICK_SKIP, build_obs, car_state
 from rl.policy import Policy
 
@@ -55,6 +56,7 @@ class MyBot(Bot):
             raise FileNotFoundError(f"No trained bot at {POLICY_PATH}. Run training/train.bat first.")
         self.policy = Policy(POLICY_PATH)
         self.logger.info("Loaded a bot trained for %.0fM steps", self.policy.timesteps / 1e6)
+        self.kickoffs = Kickoffs(1)
         self.controls = NO_INPUT
         self.last_action_frame = -TICK_SKIP
 
@@ -85,6 +87,11 @@ class MyBot(Bot):
             self.controls[None], orange=[me.team == 1],
         )[0]
 
+    def decide(self, obs: np.ndarray) -> np.ndarray:
+        choice = np.array([self.policy.choose(obs)])
+        self.kickoffs.drive(obs[None], choice)  # speedflips at kickoff
+        return self.policy.actions[choice[0]]
+
     @override
     def get_output(self, packet: GamePacket) -> ControllerState:
         playing = packet.match_info.match_phase in (MatchPhase.Active, MatchPhase.Kickoff)
@@ -95,7 +102,7 @@ class MyBot(Bot):
 
         frame = packet.match_info.frame_num
         if not 0 <= frame - self.last_action_frame < TICK_SKIP:
-            self.controls = self.policy.act(self.observe(packet))
+            self.controls = self.decide(self.observe(packet))
             self.last_action_frame = frame
 
         throttle, steer, pitch, yaw, roll, jump, boost, handbrake = self.controls.tolist()

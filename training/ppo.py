@@ -16,6 +16,9 @@ CLIP = 0.2
 ENTROPY_COEF = 0.001
 LEARNING_RATE = 1e-4
 EPOCHS = 2
+# The bot that plays for real is a running average over about the last 50 updates (7M steps). Single
+# versions wobble: they scored anywhere from 40% to 55% against the same opponent.
+AVERAGE_OVER = 50
 MINIBATCH = 50_000
 COPY_MINIBATCH = 12_500  # smaller while purely copying the coach, which can take bigger steps safely
 
@@ -49,6 +52,7 @@ class Learner:
         self.device, self.lr = device, lr
         self.policy = make_policy().to(device)
         self.critic = make_net(CRITIC_LAYERS, 1).to(device)
+        self.average = {k: v.clone() for k, v in self.policy.state_dict().items()}
         self.optimizer = torch.optim.Adam(
             list(self.policy.parameters()) + list(self.critic.parameters()), lr=lr, fused=True)
         self.steps = 0
@@ -74,12 +78,13 @@ class Learner:
         return adv, returns
 
     def update(self, obs, actions, old_logp, adv, returns, mine, coach_logp=None, coach_weight=0.0,
-               critic_only=False) -> dict:
+               coached=None, critic_only=False) -> dict:
         """
         mine: which moments our own policy was driving. The others (played by the coach or an older
               version) are only used for copying the coach.
         coach_logp: log-probabilities the coach gives to every action, or None without a coach.
         coach_weight: 1 = only copy the coach, 0 = only learn from rewards.
+        coached: which moments to copy the coach in (None = all of them)
         critic_only: leave the way it plays alone and only learn how good each moment is.
         """
         adv = (adv - adv[mine].mean()) / (adv[mine].std() + 1e-8)
@@ -104,7 +109,8 @@ class Learner:
                 copy_loss = match = torch.zeros((), device=self.device)
                 if coach_logp is not None:
                     target = coach_logp[idx]
-                    copy_loss = (target.exp() * (target - logp_all)).sum(-1).mean()
+                    copy_loss = (target.exp() * (target - logp_all)).sum(-1)
+                    copy_loss = (copy_loss if coached is None else copy_loss * coached[idx]).mean()
                     match = (target.argmax(-1) == logp_all.argmax(-1)).float().mean()
                     loss = loss + coach_weight * copy_loss
                 if critic_only:
@@ -118,22 +124,34 @@ class Learner:
                     kl = (ratio - 1 - ratio.log()).mean()
                     clipped = ((ratio - 1).abs() > CLIP).float().mean()
                 stats.append(torch.stack([x.detach() for x in (entropy, critic_loss, kl, clipped, copy_loss, match)]))
+        with torch.no_grad():
+            for k, v in self.policy.state_dict().items():
+                self.average[k].lerp_(v, 1 / AVERAGE_OVER)
         names = ("entropy", "critic_loss", "kl", "clip", "copy_loss", "coach_match")
         return dict(zip(names, torch.stack(stats).mean(0).tolist()))
 
+    def set_lr(self, lr: float):
+        for group in self.optimizer.param_groups:
+            group["lr"] = lr
+
     def state(self) -> dict:
-        return dict(policy=self.policy.state_dict(), critic=self.critic.state_dict(),
+        return dict(policy=self.policy.state_dict(), average=self.average, critic=self.critic.state_dict(),
                     optimizer=self.optimizer.state_dict(), steps=self.steps, return_std=self.return_std,
                     coached=self.coached)
 
     def load(self, state: dict):
         self.policy.load_state_dict(state["policy"])
         self.critic.load_state_dict(state["critic"])
+        self.average = {k: v.clone() for k, v in state.get("average", state["policy"]).items()}
         self.optimizer.load_state_dict(state["optimizer"])
-        for group in self.optimizer.param_groups:
-            group["lr"] = self.lr  # the current setting, not the saved one
+        self.set_lr(self.lr)  # the current setting, not the saved one
         self.steps, self.return_std = state["steps"], state["return_std"]
         self.coached = state.get("coached", False)
+
+
+def playing_policy(state: dict) -> dict:
+    """The version of a save that should play. (Older saves don't have an average.)"""
+    return state.get("average", state["policy"])
 
 
 def to_numpy_policy(policy_state: dict, steps: int) -> dict:

@@ -33,6 +33,7 @@ TEST_EVERY = 100_000_000
 TEST_MINUTES = 1000  # simulated, per opponent
 WARM_UP = 3_000_000  # with --new-rewards: steps spent only learning what the new rewards are worth
 OLD_OPPONENT_SHARE = 0.15  # share of matches played against an older version
+FAST_KICKOFFS = 0.7  # share of kickoffs where a car uses the speedflip from rl/kickoff.py
 
 # Coached runs (started with --coach): copy Nexto until COPY_UNTIL, then learn from rewards more and
 # more while the coaching fades to COACH_FLOOR. It never goes to zero: without a coach the bot loses its
@@ -40,6 +41,15 @@ OLD_OPPONENT_SHARE = 0.15  # share of matches played against an older version
 COPY_UNTIL = 75_000_000
 COACH_FADED = 300_000_000
 COACH_FLOOR = 0.1
+# Below 1 makes the coach more decisive. Nexto spreads its choices a lot, and copying that made our bot
+# press its favourite buttons only 18% of the time, so it was learning from very sloppy matches.
+COACH_TEMPERATURE = 0.5
+# From COACH_FADED on, its own best version takes over as the coach. Copying a bit of something stops it
+# forgetting things, but copying Nexto forever kept it at Nexto's level: from 288M to 453M steps it
+# always agreed with Nexto on 43% of its choices and didn't get any better.
+SELF_COACHING = 0.2
+SELF_LEARNING_RATE = 3e-5  # smaller steps from then on (1e-4 stopped improving)
+SELF_TEMPERATURE = 0.7
 COACH_MATCHES = 0.2  # share of matches against the coach once the bot has stopped only copying
 
 
@@ -67,15 +77,15 @@ def save(learner, run: str) -> Path:
     return path
 
 
-def test(path: Path, run: str, threads: int):
+def test(path: Path, run: str, threads: int) -> bool:
     """
-    Plays a save against Nexto and the best version so far. If it's better, it becomes the best version
+    Plays a save against Nexto and the best version so far. Returns whether it's better. If it's better, it becomes the best version
     and the in-game bot will use it. Without this, a run that goes wrong would replace a good bot.
     """
     import json
     import torch
     from evaluate import NEXTO, load_player, load_save, play
-    from ppo import to_numpy_policy
+    from ppo import playing_policy, to_numpy_policy
     from worker import make_simulators
     best_path, info_path = path.with_name("best.pt"), path.with_name("best.json")
     best = json.loads(info_path.read_text()) if best_path.exists() and info_path.exists() else None
@@ -101,13 +111,26 @@ def test(path: Path, run: str, threads: int):
         save_atomic(best_path, lambda p: torch.save(state, p))
         info_path.write_text(json.dumps(result))
         live = DATA_DIR / ("policy.npz" if run == "main" else f"policy-{run}.npz")
-        save_atomic(live, lambda p: np.savez(p, **to_numpy_policy(state["policy"], state["steps"])))
+        save_atomic(live, lambda p: np.savez(p, **to_numpy_policy(playing_policy(state), state["steps"])))
         text += ". New best! The in-game bot will use it next match."
     else:
         text += f". The in-game bot stays on {best['save']}."
     print(text, flush=True)
     with open(DATA_DIR / "saves" / f"{run}-tests.txt", "a") as f:
         f.write(f"{time.strftime('%Y-%m-%d %H:%M')}  {text}\n")
+    return better
+
+
+def best_version(run: str):
+    """The best version so far as a coach, or None if there isn't one yet."""
+    import torch
+    from ppo import make_policy, playing_policy
+    path = DATA_DIR / "saves" / run / "best.pt"
+    if not path.exists():
+        return None
+    policy = make_policy().to("cuda").requires_grad_(False)
+    policy.load_state_dict(playing_policy(torch.load(path, map_location="cuda", weights_only=True)))
+    return lambda obs: policy(obs) / SELF_TEMPERATURE
 
 
 def coaching(steps: int) -> tuple[float, float]:
@@ -116,6 +139,12 @@ def coaching(steps: int) -> tuple[float, float]:
         return 1.0, 0.5
     fade = max(0.0, (COACH_FADED - steps) / (COACH_FADED - COPY_UNTIL))
     return COACH_FLOOR + (0.5 - COACH_FLOOR) * fade, COACH_MATCHES
+
+
+def in_the_air(obs):
+    """Moments where the car is flying with a high ball. Nexto rarely does that, so it can't teach it."""
+    on_ground, height, ball_height = obs[:, 73] > 0, obs[:, 53] * 2300, obs[:, 2] * 2300
+    return ~on_ground & (height > 250) & (ball_height > 350)
 
 
 def key_pressed() -> str:
@@ -146,7 +175,7 @@ def main():
     parser.add_argument("--threads", type=int, default=16, help="CPU threads (lower = PC stays usable)")
     parser.add_argument("--matches", type=int, default=960, help="matches played at the same time")
     parser.add_argument("--coach", action="store_true", help="start a new run that is coached by Nexto")
-    parser.add_argument("--lr", type=float, default=1e-4, help="learning rate")
+    parser.add_argument("--lr", type=float, help="learning rate (leave it out to let it pick)")
     parser.add_argument("--steps", type=float, help="stop after this many million more steps")
     parser.add_argument("--new-rewards", action="store_true",
                         help="use this once after changing rewards: it learns what they're worth before it changes "
@@ -155,17 +184,20 @@ def main():
 
     import torch
     from coach import Coach
-    from ppo import Learner, make_policy, sample
+    from ppo import LEARNING_RATE, Learner, make_policy, playing_policy, sample
     from stages import STAGES, stage_for
+    from rl.kickoff import Kickoffs
     from worker import RUNNING, TERMINATED, keep_awake, make_simulators
 
-    learner = Learner(lr=args.lr)
+    learner = Learner(lr=args.lr or LEARNING_RATE)
     saves = list_saves(args.run)
     if saves:
         learner.load(torch.load(saves[-1], map_location="cuda", weights_only=True))
     elif args.coach:
         learner.coached = True
-    coach = Coach(DATA_DIR / "nexto" / "nexto-weights.npz") if learner.coached else None
+    nexto = Coach(DATA_DIR / "nexto" / "nexto-weights.npz") if learner.coached else None
+    coach = (lambda obs: nexto(obs) / COACH_TEMPERATURE) if nexto else None
+    best = best_version(args.run) if coach else None
     # A coached bot skips the basics: it learns those from the coach
     pick_stage = lambda: max(stage_for(learner.steps), 1 if coach else 0)
     stop_at = learner.steps + args.steps * 1e6 if args.steps else float("inf")
@@ -173,7 +205,7 @@ def main():
     print(f"{learner.steps / 1e6:.0f}M steps so far, stage {STAGES[stage]['name']}. Starting simulators...", flush=True)
 
     # Older versions of itself to play against
-    old_policies = [torch.load(p, map_location="cuda", weights_only=True)["policy"] for p in saves[:-1]]
+    old_policies = [playing_policy(torch.load(p, map_location="cuda", weights_only=True)) for p in saves[:-1]]
     opponent = make_policy().to("cuda")
 
     keep_awake()
@@ -197,6 +229,7 @@ def main():
     buf_logp, buf_val, buf_next, buf_rew, buf_end, buf_cut = (torch.zeros(shape, device="cuda") for _ in range(6))
     results = dict(rewards=np.zeros(shape, dtype=np.float32), done=np.zeros(shape, dtype=np.int8),
                    scorer=np.zeros((ROLLOUT, n_matches), dtype=np.int8))
+    kickoffs, on_script = Kickoffs(n_agents, FAST_KICKOFFS), np.zeros(shape, dtype=bool)
     drivers = {}
     last_save, score = learner.steps, dict(old=[0, 0], coach=[0, 0])
     last_test = learner.steps
@@ -207,6 +240,11 @@ def main():
             start = time.perf_counter()
             guests = []  # (name, policy, matches, cars, cars on the GPU)
             coach_weight, coach_share = coaching(learner.steps) if coach else (0.0, 0.0)
+            self_coached = best is not None and learner.steps >= COACH_FADED
+            if self_coached:
+                coach_weight = SELF_COACHING
+                if not args.lr:
+                    learner.set_lr(SELF_LEARNING_RATE)
             if coach:
                 guests.append(("coach", coach, *guest_cars(0, coach_share)))
             if old_policies and coach_weight < 1:
@@ -231,7 +269,9 @@ def main():
                     logits[theirs] = driver(obs[theirs])
                 actions, logp = sample(logits)
                 buf_obs[t, cars], buf_act[t, cars], buf_logp[t, cars] = obs, actions, logp
-                sims.actions[cars] = actions.cpu().numpy()
+                pressed = actions.cpu().numpy()
+                on_script[t, cars] = kickoffs.drive(sims.obs[cars], pressed, cars)
+                sims.actions[cars] = pressed
 
             def record(t, g):
                 nonlocal metrics
@@ -282,15 +322,18 @@ def main():
             played = time.perf_counter()
 
             # 2. Learn. Rewards only teach it about the cars it was driving itself.
-            mine = torch.ones(shape, dtype=torch.bool, device="cuda")
+            mine = ~gpu(on_script)
             for *_, cars in guests:
                 mine[:, cars] = False
             flat = lambda x: x.flatten(0, 1)
             coach_logp = None
             if coach_weight > 0:
-                coach_logp = torch.cat([torch.log_softmax(coach(o), -1) for o in flat(buf_obs).split(20_000)])
+                teacher = best if self_coached else coach
+                coach_logp = torch.cat([torch.log_softmax(teacher(o), -1) for o in flat(buf_obs).split(20_000)])
             result = learner.update(flat(buf_obs), flat(buf_act), flat(buf_logp), flat(adv), flat(returns),
                                     flat(mine), coach_logp, coach_weight,
+                                    coached=None if self_coached or not coach_weight
+                                    else ~in_the_air(flat(buf_obs)),
                                     critic_only=learner.steps < warm_until)
             new_steps = int(mine.sum())
             learner.steps += new_steps
@@ -338,9 +381,10 @@ def main():
             if key in ("s", "q") or learner.steps - last_save >= SAVE_EVERY or learner.steps >= stop_at:
                 path = save(learner, args.run)
                 if learner.steps - last_test >= TEST_EVERY or (learner.steps >= stop_at and key != "q"):
-                    test(path, args.run, args.threads)
+                    if test(path, args.run, args.threads) and coach:
+                        best = best_version(args.run)
                     last_test = learner.steps
-                old_policies.append({k: v.clone() for k, v in learner.policy.state_dict().items()})
+                old_policies.append({k: v.clone() for k, v in learner.average.items()})
                 old_policies = old_policies[-20:]
                 last_save, score = learner.steps, dict(old=[0, 0], coach=[0, 0])
             if key == "q":

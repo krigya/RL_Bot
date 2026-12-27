@@ -31,7 +31,6 @@ class Policy:
         x = np.exp(x - x.max())
         return x / x.sum()
 
-    def act(self, obs: np.ndarray, deterministic: bool = True) -> np.ndarray:
-        p = self.probabilities(obs)
-        i = int(p.argmax()) if deterministic else int(np.random.choice(len(p), p=p / p.sum()))
-        return self.actions[i]
+    def choose(self, obs: np.ndarray) -> int:
+        """The button combo it likes best. self.actions has what each number means."""
+        return int(self.probabilities(obs).argmax())

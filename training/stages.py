@@ -25,19 +25,19 @@ STAGES = [
         starts=dict(kickoff=0.2, random=0.7, shot=0.1),
     ),
     dict(
-        # Learn to actually play: score, defend, manage boost, start going up for the ball.
+        # Learn to actually play: score, defend, manage boost, and control the ball in the air.
         name="2-game",
         # Goals have to be worth more than everything else put together, so the rest is only a nudge.
         until=10_000_000_000,
         rewards=dict(
             strong_touch=10, speed_to_ball=0.2,
             ball_to_goal=2, goal=200, concede=200, boost_pickup=10, boost_keep=0.1,
-            demo=40, aerial_touch=30,
+            demo=40, aerial_touch=40, air_dribble=60, flip_reset=40, reset_shot=80, aerial_goal=100,
         ),
-        starts=dict(kickoff=0.35, random=0.3, shot=0.15, aerial=0.1, wall=0.05, dribble=0.05),
+        starts=dict(kickoff=0.35, random=0.15, shot=0.1, aerial=0.2, wall=0.15, dribble=0.05),
     ),
     dict(
-        # Mechanics: aerials, air dribbles and flip resets become worth real points.
+        # Mechanics: aerials, air dribbles and flip resets become worth even more. (Not tested yet.)
         name="3-mechy",
         until=100_000_000_000,
         rewards=dict(
