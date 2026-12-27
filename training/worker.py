@@ -36,13 +36,13 @@ class SharedArrays:
             offset += (int(np.prod(shape)) * np.dtype(dtype).itemsize + 63) // 64 * 64
 
 
-def worker(shm_name, n_matches, first, count, go, done, seed):
+def worker(shm_name, n_matches, first, count, go, done, seed, starts):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     random.seed(seed)
     np.random.seed(seed)
     shared = SharedArrays(n_matches, shm_name)
     stage = int(shared.stage[0])
-    envs = [build_env(stage) for _ in range(count)]
+    envs = [build_env(stage, starts) for _ in range(count)]
 
     my_cars = slice(2 * first, 2 * (first + count))
 
@@ -60,7 +60,7 @@ def worker(shm_name, n_matches, first, count, go, done, seed):
             return
         if shared.stage[0] != stage:
             stage = int(shared.stage[0])
-            envs = [build_env(stage) for _ in range(count)]
+            envs = [build_env(stage, starts) for _ in range(count)]
             for env in envs:
                 env.reset()
         finished = []
@@ -88,9 +88,9 @@ def worker(shm_name, n_matches, first, count, go, done, seed):
 
 
 class Simulators:
-    """Steps every match in parallel."""
+    """Steps every match in parallel. starts: use these starting situations instead of the stage's."""
 
-    def __init__(self, n_procs: int, matches_per_proc: int, stage: int):
+    def __init__(self, n_procs: int, matches_per_proc: int, stage: int, starts: dict | None = None):
         self.n_matches = n_procs * matches_per_proc
         self.shared = SharedArrays(self.n_matches)
         self.shared.stage[0] = stage
@@ -101,7 +101,7 @@ class Simulators:
         self.procs = [
             ctx.Process(target=worker, daemon=True, args=(
                 self.shared.name, self.n_matches, p * matches_per_proc, matches_per_proc,
-                self.go[p], self.done, (seed + 7919 * p) % 2**32))
+                self.go[p], self.done, (seed + 7919 * p) % 2**32, starts))
             for p in range(n_procs)]
         for p in self.procs:
             p.start()

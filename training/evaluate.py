@@ -1,9 +1,12 @@
 """
-Plays simulated 1v1 matches to see how good the bot is: against the starter ball-chasing bot,
-and against an older version of itself.
+Plays simulated 1v1 matches from kickoff to see how good the bot is.
 
-    python evaluate.py                    newest save vs. the oldest one that's still around
-    python evaluate.py --a 500 --b 250    the saves closest to 500M and 250M steps
+    python evaluate.py                      newest save vs. the starter bot, Nexto and its oldest save
+    python evaluate.py main:100 main:25     two saves against each other (run name : millions of steps)
+    python evaluate.py coached nexto        newest save of another run vs. Nexto
+
+Players: "starter" (the ball chaser this project began with), "nexto" (a public bot, about GC1),
+a run name, or run:steps.
 """
 
 import os
@@ -11,107 +14,97 @@ import os
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 
 import argparse
-import multiprocessing as mp
-import random
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-import numpy as np
-from env import build_env, observe
-from rl.obs import TICK_SKIP, make_action_table
-from rl.policy import Policy
 from train import DATA_DIR, list_saves
 
-TABLE = make_action_table()
+NEXTO = DATA_DIR / "nexto" / "nexto-weights.npz"
 
 
-def chaser(obs):
-    """The bot this project started with: full throttle at the ball."""
-    forward, right = obs[80], obs[81]  # where the ball is relative to the car
-    steer = 0 if abs(np.arctan2(right, forward)) < 0.1 else np.sign(right)
-    return int(np.flatnonzero((TABLE == [1, steer, 0, steer, 0, 0, 0, 0]).all(1))[0])
+def starter():
+    """Full throttle at the ball."""
+    import torch
+    from rl.obs import make_action_table
+    rows = [tuple(r) for r in make_action_table().tolist()]
+    drive = [rows.index((1, steer, 0, steer, 0, 0, 0, 0)) for steer in (-1, 0, 1)]
+    drive = torch.tensor(drive, device="cuda")
+
+    def play(obs):
+        angle = torch.atan2(obs[:, 81], obs[:, 80])  # direction of the ball from the car
+        return drive[torch.where(angle.abs() < 0.1, 0, angle.sign()).long() + 1]
+    return play
 
 
-def load(path):
-    if path is None:
-        return chaser
-    policy = Policy(path)
-    return lambda obs: int(policy.probabilities(obs).argmax())
+def load_player(name: str):
+    import torch
+    from coach import Coach
+    from ppo import make_policy
+    if name == "starter":
+        return name, starter()
+    if name == "nexto":
+        coach = Coach(NEXTO)
+        return name, lambda obs: coach(obs).argmax(-1)
+    run, _, millions = name.partition(":")
+    saves = list_saves(run)
+    if not saves:
+        sys.exit(f"No saves for '{run}'. Train it first.")
+    path = min(saves, key=lambda s: abs(int(s.stem[:-1]) - float(millions))) if millions else saves[-1]
+    policy = make_policy().to("cuda")
+    policy.load_state_dict(torch.load(path, map_location="cuda", weights_only=True)["policy"])
+    return f"{run}:{path.stem}", lambda obs: policy(obs).argmax(-1)
 
 
-def play(job):
-    """A chunk of matches from kickoff. The two bots swap sides after every one."""
-    path_a, path_b, seed, minutes = job
-    random.seed(seed)
-    np.random.seed(seed)
-    a, b = load(path_a), load(path_b)
-    env = build_env(0, starts={"kickoff": 1})
-    goals_a = goals_b = touches = air = steps = 0
-    a_is_blue = seed % 2 == 0
-    while steps < minutes * 60 * 120 / TICK_SKIP:
-        env.reset()
-        done = False
-        blue, orange = (a, b) if a_is_blue else (b, a)
-        while not done:
-            obs = observe([env])
-            _, _, term, trunc = env.step({"blue-0": blue(obs[0]), "orange-0": orange(obs[1])})
-            steps += 1
-            mine = env.state.cars["blue-0" if a_is_blue else "orange-0"]
-            if mine.ball_touches:
-                touches += 1
-                air += int(not mine.on_ground and mine.physics.position[2] > 300)
-            done = any(term.values()) or any(trunc.values())
-        scorer = env.state.scoring_team
-        if scorer is not None:
-            if (scorer == 0) == a_is_blue:
-                goals_a += 1
-            else:
-                goals_b += 1
-        a_is_blue = not a_is_blue
-    return goals_a, goals_b, touches, air, steps
+def play(sims, a, b, minutes: float) -> tuple[int, int, float]:
+    """Goals for a, goals for b, and simulated minutes. Player a is blue in half of the matches."""
+    import torch
+    from rl.obs import TICK_SKIP
+    shared, n = sims.shared, sims.n_matches
+    a_blue = torch.arange(n, device="cuda") % 2 == 0
+    a_cars = torch.arange(n, device="cuda") * 2 + (~a_blue)
+    b_cars = torch.arange(n, device="cuda") * 2 + a_blue
+    a_team = (~a_blue).cpu().numpy()
+    won = lost = 0
+    steps = int(minutes * 60 * 120 / TICK_SKIP / n)
+    actions = torch.zeros(2 * n, dtype=torch.int64, device="cuda")
+    with torch.no_grad():
+        for _ in range(steps):
+            obs = torch.from_numpy(shared.obs).to("cuda")
+            actions[a_cars], actions[b_cars] = a(obs[a_cars]), b(obs[b_cars])
+            sims.step(actions.cpu().numpy())
+            scored = shared.scorer >= 0
+            won += int((scored & (shared.scorer == a_team)).sum())
+            lost += int((scored & (shared.scorer != a_team)).sum())
+    return won, lost, steps * n * TICK_SKIP / 120 / 60
 
 
 def main():
-    import torch
-    from ppo import to_numpy_policy
-
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--run", default="main")
-    parser.add_argument("--a", type=float, help="millions of steps")
-    parser.add_argument("--b", type=float, help="millions of steps")
-    parser.add_argument("--minutes", type=float, default=60, help="simulated match time per opponent")
-    parser.add_argument("--procs", type=int, default=8)
+    parser.add_argument("players", nargs="*", help="first player, then everyone it should play against")
+    parser.add_argument("--minutes", type=float, default=1000, help="simulated match time per opponent")
+    parser.add_argument("--procs", type=int, default=20)
     args = parser.parse_args()
 
-    saves = list_saves(args.run)
-    if not saves:
-        sys.exit("No saves yet. Run train.bat first.")
-
-    def pick(millions, default):
-        return default if millions is None else min(saves, key=lambda s: abs(int(s.stem[:-1]) - millions))
-
-    def export(save):
-        out = DATA_DIR / f"eval-{save.stem}.npz"
-        state = torch.load(save, map_location="cpu", weights_only=True)
-        np.savez(out, **to_numpy_policy(state["policy"], state["steps"]))
-        return out
-
-    a, b = pick(args.a, saves[-1]), pick(args.b, saves[0])
-    path_a = export(a)
-    opponents = [("the starter bot", None)] + ([(f"itself at {b.stem}", export(b))] if b != a else [])
-    try:
-        with mp.get_context("spawn").Pool(args.procs) as pool:
-            for name, path_b in opponents:
-                jobs = [(path_a, path_b, seed, args.minutes / args.procs) for seed in range(args.procs)]
-                won, lost, touches, air, steps = np.sum(pool.map(play, jobs), axis=0)
-                minutes = steps * TICK_SKIP / 120 / 60
-                print(f"{a.stem} bot vs {name}: {won}-{lost} over {minutes:.0f} simulated minutes, "
-                      f"{touches / minutes:.1f} touches/min ({100 * air / max(1, touches):.0f}% in the air)", flush=True)
-    finally:
-        for p in {path_a, *(p for _, p in opponents if p)}:
-            p.unlink(missing_ok=True)
+    from worker import Simulators
+    players = args.players or ["main"]
+    if len(players) == 1:
+        run = players[0].partition(":")[0]
+        players += ["starter"] + (["nexto"] if NEXTO.exists() else [])
+        saves = list_saves(run)
+        if len(saves) > 1:
+            players.append(f"{run}:{saves[0].stem[:-1]}")
+    (name_a, a), *others = [load_player(p) for p in players]
+    for name_b, b in others:
+        sims = Simulators(args.procs, 24, 0, starts={"varied_kickoff": 1})
+        try:
+            won, lost, minutes = play(sims, a, b, args.minutes)
+        finally:
+            sims.close()
+        print(f"{name_a} vs {name_b}: {won}-{lost} ({100 * won / max(1, won + lost):.0f}% of goals)"
+              f" in {minutes:.0f} simulated minutes", flush=True)
 
 
 if __name__ == "__main__":

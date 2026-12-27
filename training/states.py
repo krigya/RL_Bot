@@ -42,8 +42,16 @@ class SituationMutator(StateMutator):
 
     def apply(self, state, shared_info):
         name = random.choices(self.names, self.weights)[0]
-        if name == "kickoff":
+        if name in ("kickoff", "varied_kickoff"):
             self.kickoff_mutator.apply(state, shared_info)
+            if name == "varied_kickoff":
+                # For testing. Without tiny differences, two bots that always press their top choice
+                # would play out the same five kickoffs identically, over and over.
+                state.ball.position[:2] += np.random.uniform(-3, 3, 2)
+                for car in state.cars.values():
+                    phys = car.physics
+                    phys.position[:2] += np.random.uniform(-15, 15, 2)
+                    phys.euler_angles = phys.euler_angles + vec(0, random.uniform(-0.03, 0.03), 0)
             return
         cars = list(state.cars.values())
         attacker = random.choice(cars)
