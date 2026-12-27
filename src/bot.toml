@@ -27,7 +27,8 @@ logo_file = ""
 [details]
 # Short description of the bot
 description = """
-Learned to play by itself with reinforcement learning. Trained in training/.
+Learned by copying Nexto (by Rolv-Arild Braaten and the Necto team, CC BY-NC-SA 4.0),
+then by playing itself. Trained in training/.
 """
 # Fun fact about the bot
 fun_fact = "Made possible by RLBot v5"
