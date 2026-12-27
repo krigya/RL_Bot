@@ -122,13 +122,13 @@ class Simulators:
         self.shared = SharedArrays(self.n_matches)
         self.shared.stage[0] = stage
         ctx = mp.get_context("spawn")
-        self.done = ctx.Semaphore(0)
+        self.stepped = ctx.Semaphore(0)
         self.go = [ctx.Semaphore(0) for _ in range(n_procs)]
         seed = int(time.time()) % 2**31
         self.procs = [
             ctx.Process(target=worker, daemon=True, args=(
                 self.shared.name, self.n_matches, p * matches_per_proc, matches_per_proc,
-                self.go[p], self.done, (seed + 7919 * p) % 2**32, starts))
+                self.go[p], self.stepped, (seed + 7919 * p) % 2**32, starts))
             for p in range(n_procs)]
         for p in self.procs:
             p.start()
@@ -153,7 +153,7 @@ class Simulators:
 
     def wait(self, group: int = 0):
         for _ in self.procs:
-            while not self.done.acquire(timeout=20):
+            while not self.stepped.acquire(timeout=20):
                 dead = [p.pid for p in self.procs if not p.is_alive()]
                 if dead:
                     raise RuntimeError(f"Simulator process crashed (see the error above): {dead}")
