@@ -112,3 +112,5 @@ ENV/
 
 # RLBot
 RLBotServer*
+
+.env
