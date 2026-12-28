@@ -34,6 +34,7 @@ TEST_MINUTES = 1000  # simulated, per opponent
 WARM_UP = 3_000_000  # with --new-rewards: steps spent only learning what the new rewards are worth
 OLD_OPPONENT_SHARE = 0.15  # share of matches played against an older version
 FAST_KICKOFFS = 0.7  # share of kickoffs where a car uses the speedflip from rl/kickoff.py
+FAKE_KICKOFFS = 0.1  # share where it waits, rolls up slowly or brakes instead
 
 # Coached runs (started with --coach): copy Nexto until COPY_UNTIL, then learn from rewards more and
 # more while the coaching fades to COACH_FLOOR. It never goes to zero: without a coach the bot loses its
@@ -232,7 +233,7 @@ def main():
     buf_logp, buf_val, buf_next, buf_rew, buf_end, buf_cut = (torch.zeros(shape, device="cuda") for _ in range(6))
     results = dict(rewards=np.zeros(shape, dtype=np.float32), done=np.zeros(shape, dtype=np.int8),
                    scorer=np.zeros((ROLLOUT, n_matches), dtype=np.int8))
-    kickoffs, on_script = Kickoffs(n_agents, FAST_KICKOFFS), np.zeros(shape, dtype=bool)
+    kickoffs, on_script = Kickoffs(n_agents, FAST_KICKOFFS, FAKE_KICKOFFS), np.zeros(shape, dtype=bool)
     drivers = {}
     last_save, score = learner.steps, dict(old=[0, 0], coach=[0, 0])
     last_test = learner.steps
