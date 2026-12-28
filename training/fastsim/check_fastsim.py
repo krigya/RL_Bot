@@ -64,7 +64,7 @@ def main():
     first_gap, seen, wrong_end = [], np.zeros(len(METRICS)), 0
     for stage in (1, 2):
         fast = FastSimulators(args.dll, 1, 1, stage, pool=50)
-        for start in ("kickoff", "random", "shot", "aerial", "wall", "dribble", "demo", "reset"):
+        for start in ("kickoff", "random", "shot", "aerial", "wall", "dribble", "air_dribble", "demo", "reset"):
             env = build_env(stage, {start: 1})
             env.state_mutator.mutators = (env.state_mutator.mutators[0], RareEvents({start: 1}))
             for _ in range(args.games):
@@ -72,14 +72,14 @@ def main():
                 fast.reset(0, start_row(env.state))
                 obs, gap = observe([env]), None
                 worst["input"] = max(worst["input"], np.abs(obs - fast.obs).max())
-                rare = start in ("demo", "reset")
+                rare = start in ("demo", "reset", "air_dribble")
                 for t in range(400):
                     choice = []
                     for o in obs:
                         p = policy.probabilities(o).astype(float)
                         choice.append(int(np.random.choice(90, p=p / p.sum())))
-                    if rare and t < 15:  # hold still (reset) or drive straight ahead with boost (demo)
-                        choice = [FORWARD if start == "demo" else NOTHING] * 2
+                    if rare and t < 15:  # hold still (reset) or boost straight ahead (the others)
+                        choice = [NOTHING if start == "reset" else FORWARD] * 2
                     _, reward, term, trunc = env.step(dict(zip(AGENTS, choice)))
                     fast.step(np.array(choice))
                     obs = observe([env])

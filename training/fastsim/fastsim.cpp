@@ -24,6 +24,7 @@ constexpr int TICK_SKIP = 8, N_PADS = 34, CAR_SIZE = 29, OBS_SIZE = 9 + N_PADS +
 constexpr int N_ACTIONS = 90, START_CAR = 23, START_SIZE = 9 + 2 * START_CAR, CHUNK = 4;
 constexpr float POS_COEF = 1 / 2300.f, VEL_COEF = 1 / 2300.f, ANG_COEF = 1 / 5.5f;
 constexpr float MAX_FLIP_TIME = 1.25f, FLIP_TORQUE_TIME = 0.65f, GOAL_LINE = 5215.5f;
+constexpr int AIR_TOUCH_GAP = 4, MOST_AIR_TOUCHES = 8;
 constexpr int TOUCH_COOLDOWN = 15, NO_TOUCH_TICKS = 12 * 120, MAX_TICKS = 90 * 120;
 enum Done : int8_t { RUNNING = 0, TERMINATED = 1, TRUNCATED = 2 };
 
@@ -33,7 +34,7 @@ struct Weights {
         boost_pickup, boost_keep, demo, aerial_touch, air_dribble, flip_reset, reset_shot;
 };
 struct Metrics {
-    float touches, aerial_touches, touch_height, flip_resets, goals, aerial_goals, demos, speed, in_air, boost;
+    float touches, aerial_touches, touch_height, flip_resets, goals, aerial_goals, demos, speed, in_air, boost, air_dribbles;
 };
 constexpr int N_METRICS = sizeof(Metrics) / sizeof(float);
 
@@ -53,7 +54,7 @@ struct CarView {
 struct Memory {  // what the rewards remember about a car
     float boost;
     bool demoed, had_flip, has_reset;
-    int air_touches, since_touch;
+    int air_touches, since_touch, air_wait, air_paid;
 };
 
 static float dot3(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
@@ -155,7 +156,7 @@ struct Match {
         last_touch_car = -1;
         look();
         for (int c = 0; c < 2; c++)
-            memory[c] = {view[c].boost, view[c].demo_timer > 0, view[c].has_flip, false, 0, TOUCH_COOLDOWN};
+            memory[c] = {view[c].boost, view[c].demo_timer > 0, view[c].has_flip, false, 0, TOUCH_COOLDOWN, 0, 0};
         memcpy(last_ball_vel, ball + 3, sizeof last_ball_vel);
     }
 
@@ -236,7 +237,7 @@ struct Match {
                     stats.demos++;
                     rewards[1 - c] += w.demo;
                 }
-                mem.air_touches = 0, mem.has_reset = false;
+                mem.air_touches = 0, mem.has_reset = false, mem.air_wait = mem.air_paid = 0;
             } else {
                 const float d[3] = {bx - v.pos[0], by - v.pos[1], bz - v.pos[2]};
                 const float dist = std::sqrt(dot3(d, d)) + 1e-6f;
@@ -255,6 +256,7 @@ struct Match {
                     r += w.boost_pickup * (std::sqrt(v.boost / 100) - std::sqrt(mem.boost / 100));
 
                 mem.since_touch++;
+                mem.air_wait = std::max(0, mem.air_wait - 1);
                 const bool open_air = v.pos[2] > 300 && std::abs(v.pos[0]) < 3900 && std::abs(v.pos[1]) < 4950 && v.pos[2] < 1900;
                 const bool got_reset = v.has_flip && !mem.had_flip && open_air && dist < 220;
                 if (got_reset) {
@@ -275,7 +277,14 @@ struct Match {
                         const float useful = 0.15f + 0.85f * std::min(1.f, std::max(0.f, side * change[1] / 1500));
                         r += w.aerial_touch * height * useful;
                         stats.aerial_touches++;
-                        if (mem.air_touches) r += w.air_dribble * height * useful * std::min(mem.air_touches, 3) / 3;
+                        if (mem.air_wait == 0 && mem.air_paid < MOST_AIR_TOUCHES) {
+                            if (mem.air_touches) {
+                                r += w.air_dribble * (0.3f + 0.7f * std::min(1.f, std::max(0.f, side * bv[1] / 1000)));
+                                stats.air_dribbles++;
+                                mem.air_paid++;
+                            }
+                            mem.air_wait = AIR_TOUCH_GAP;
+                        }
                         mem.air_touches++;
                         if (mem.has_reset && v.flipping) {
                             r += w.reset_shot * strength;
@@ -284,7 +293,8 @@ struct Match {
                     }
                     last_touch_car = c, last_touch_in_air = in_air_touch;
                 }
-                if (!airborne && !(open_air && dist < 220)) mem.air_touches = 0, mem.has_reset = false;
+                if (!airborne && !(open_air && dist < 220))
+                    mem.air_touches = 0, mem.has_reset = false, mem.air_wait = mem.air_paid = 0;
                 mem.had_flip = v.has_flip;
             }
             mem.boost = v.boost, mem.demoed = demoed;

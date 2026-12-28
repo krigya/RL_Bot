@@ -142,7 +142,10 @@ def coaching(steps: int) -> tuple[float, float]:
 
 
 def in_the_air(obs):
-    """Moments where the car is flying with a high ball. Nexto rarely does that, so it can't teach it."""
+    """
+    Moments where the car is flying with a high ball. No coaching there: neither Nexto nor its older self
+    can control the ball in the air, so copying them would hold it back.
+    """
     on_ground, height, ball_height = obs[:, 73] > 0, obs[:, 53] * 2300, obs[:, 2] * 2300
     return ~on_ground & (height > 250) & (ball_height > 350)
 
@@ -165,7 +168,7 @@ def summarise(metrics: np.ndarray, n_steps: int) -> dict:
         touches_per_min=total["touches"] / hours / 60, air_touch_pct=100 * total["aerial_touches"] / touches,
         touch_height=total["touch_height"] / touches, goals_per_hour=total["goals"] / hours,
         air_goal_pct=100 * total["aerial_goals"] / goals, resets_per_hour=total["flip_resets"] / hours,
-        demos_per_hour=total["demos"] / hours, speed=total["speed"] / n_steps / 2,
+        air_dribbles_per_hour=total["air_dribbles"] / hours, demos_per_hour=total["demos"] / hours, speed=total["speed"] / n_steps / 2,
         in_air_pct=50 * total["in_air"] / n_steps, boost=total["boost"] / n_steps / 2)
 
 
@@ -332,8 +335,7 @@ def main():
                 coach_logp = torch.cat([torch.log_softmax(teacher(o), -1) for o in flat(buf_obs).split(20_000)])
             result = learner.update(flat(buf_obs), flat(buf_act), flat(buf_logp), flat(adv), flat(returns),
                                     flat(mine), coach_logp, coach_weight,
-                                    coached=None if self_coached or not coach_weight
-                                    else ~in_the_air(flat(buf_obs)),
+                                    coached=~in_the_air(flat(buf_obs)) if coach_weight else None,
                                     critic_only=learner.steps < warm_until)
             new_steps = int(mine.sum())
             learner.steps += new_steps
@@ -363,7 +365,7 @@ def main():
             print(f"[{STAGES[stage]['name']}] {learner.steps / 1e6:7.1f}M | {row['steps_per_sec'] / 1000:3.0f}k/s"
                   f" | touches/min {s['touches_per_min']:4.1f} ({s['air_touch_pct']:2.0f}% air)"
                   f" | goals/hr {s['goals_per_hour']:4.0f} ({s['air_goal_pct']:2.0f}% air)"
-                  f" | resets/hr {s['resets_per_hour']:4.1f} | speed {s['speed']:4.0f}"
+                  f" | air dribble touches/hr {s['air_dribbles_per_hour']:4.0f} | resets/hr {s['resets_per_hour']:4.1f} | speed {s['speed']:4.0f}"
                   f" | entropy {result['entropy']:.2f}{versus}", flush=True)
             if not np.isfinite(result["critic_loss"]):
                 raise RuntimeError("Training blew up (NaN). Nothing was saved; restart to go back to the last save.")

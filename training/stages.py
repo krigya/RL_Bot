@@ -32,9 +32,9 @@ STAGES = [
         rewards=dict(
             strong_touch=10, speed_to_ball=0.2,
             ball_to_goal=2, goal=200, concede=200, boost_pickup=10, boost_keep=0.1,
-            demo=40, aerial_touch=40, air_dribble=60, flip_reset=40, reset_shot=80, aerial_goal=100,
+            demo=40, aerial_touch=40, air_dribble=25, flip_reset=40, reset_shot=80, aerial_goal=100,
         ),
-        starts=dict(kickoff=0.35, random=0.15, shot=0.1, aerial=0.2, wall=0.15, dribble=0.05),
+        starts=dict(kickoff=0.3, random=0.13, shot=0.07, aerial=0.15, air_dribble=0.15, wall=0.15, dribble=0.05),
     ),
     dict(
         # Mechanics: aerials, air dribbles and flip resets become worth even more. (Not tested yet.)
@@ -46,7 +46,7 @@ STAGES = [
             boost_keep=0.1, demo=40,
             aerial_touch=60, air_dribble=40, flip_reset=80, reset_shot=120,
         ),
-        starts=dict(kickoff=0.35, random=0.15, shot=0.1, aerial=0.2, wall=0.12, dribble=0.08),
+        starts=dict(kickoff=0.3, random=0.1, shot=0.07, aerial=0.18, air_dribble=0.15, wall=0.15, dribble=0.05),
     ),
 ]
 

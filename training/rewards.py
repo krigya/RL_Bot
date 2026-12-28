@@ -7,15 +7,16 @@ from rlgym.api import RewardFunction
 
 GOAL_Y = 5120
 TOUCH_COOLDOWN = 15  # steps (1 second) without a touch before the next one pays "touch" again
+AIR_TOUCH_GAP, MOST_AIR_TOUCHES = 4, 8  # "air_dribble" pays at most every 4 steps, 8 times per flight
 METRICS = ("touches", "aerial_touches", "touch_height", "flip_resets", "goals",
-           "aerial_goals", "demos", "speed", "in_air", "boost")
+           "aerial_goals", "demos", "speed", "in_air", "boost", "air_dribbles")
 
 
 class _Memory:
     """What we remember about a car between steps."""
 
     __slots__ = ("boost", "demoed", "had_flip", "air_touches", "has_reset",
-                 "since_touch")
+                 "since_touch", "air_wait", "air_paid")
 
     def __init__(self, car):
         self.boost = car.boost_amount
@@ -24,6 +25,7 @@ class _Memory:
         self.air_touches = 0  # touches since the car last left a surface
         self.has_reset = False  # got a flip reset and hasn't landed since
         self.since_touch = TOUCH_COOLDOWN
+        self.air_wait = self.air_paid = 0  # steps until air_dribble can pay again, times it paid this flight
 
 
 class BotReward(RewardFunction):
@@ -73,7 +75,7 @@ class BotReward(RewardFunction):
                     for other in agents:
                         if state.cars[other].team_num != car.team_num:
                             rewards[other] = rewards.get(other, 0.0) + w["demo"]
-                mem.air_touches, mem.has_reset = 0, False
+                mem.air_touches, mem.has_reset, mem.air_wait, mem.air_paid = 0, False, 0, 0
             else:
                 phys = car.physics
                 px, py, pz = phys.position.tolist()
@@ -98,6 +100,7 @@ class BotReward(RewardFunction):
 
                 touched = car.ball_touches > 0
                 mem.since_touch += 1
+                mem.air_wait = max(0, mem.air_wait - 1)
                 in_open_air = pz > 300 and abs(px) < 3900 and abs(py) < 4950 and pz < 1900
 
                 # Flip reset: the flip comes back while up in the air because the wheels hit the ball.
@@ -125,8 +128,14 @@ class BotReward(RewardFunction):
                         useful = 0.15 + 0.85 * min(1.0, useful)
                         r += w["aerial_touch"] * height * useful
                         stats["aerial_touches"] += 1
-                        if mem.air_touches:
-                            r += w["air_dribble"] * height * useful * min(mem.air_touches, 3) / 3
+                        # Keeping the ball up there. Soft touches count just as much as hard ones, but
+                        # it has to be going the right way.
+                        if mem.air_wait == 0 and mem.air_paid < MOST_AIR_TOUCHES:
+                            if mem.air_touches:
+                                r += w["air_dribble"] * (0.3 + 0.7 * min(1.0, max(0.0, side * vy / 1000)))
+                                stats["air_dribbles"] += 1
+                                mem.air_paid += 1
+                            mem.air_wait = AIR_TOUCH_GAP
                         mem.air_touches += 1
                         if mem.has_reset and car.is_flipping:
                             r += w["reset_shot"] * strength
@@ -134,7 +143,7 @@ class BotReward(RewardFunction):
                     self.last_touch = (agent, in_air_touch)
 
                 if not airborne and not (in_open_air and dist < 220):
-                    mem.air_touches, mem.has_reset = 0, False
+                    mem.air_touches, mem.has_reset, mem.air_wait, mem.air_paid = 0, False, 0, 0
                 mem.had_flip = car.has_flip
 
             mem.boost, mem.demoed = car.boost_amount, car.is_demoed

@@ -132,6 +132,22 @@ class SituationMutator(StateMutator):
                 attacker.flip_time = 1.0
         self._put_defender(defender, ball)
 
+    def air_dribble(self, state, attacker, defender):
+        """Already flying right behind the ball at about the same speed, so a second touch is within reach."""
+        ball = vec(random.uniform(-2200, 2200), random.uniform(-2500, 2000), random.uniform(500, 1300))
+        ball_vel = vec(random.uniform(-200, 200), random.uniform(400, 1300), random.uniform(0, 550))
+        place_ball(state, ball, ball_vel, spin=1)
+        pos = ball + vec(random.uniform(-40, 40), -random.uniform(165, 240), -random.uniform(30, 110))
+        d = ball - pos
+        place_car(attacker, pos, yaw_to(pos, ball) + random.gauss(0, 0.1), pitch=random.uniform(0.3, 1.0),
+                  roll=random.choice([0, random.uniform(-math.pi, math.pi)]),
+                  vel=ball_vel + d / np.linalg.norm(d) * random.uniform(0, 250),
+                  boost=random.uniform(40, 100), ground=False)
+        if random.random() < 0.5:
+            attacker.has_jumped = attacker.has_flipped = True
+            attacker.flip_time = 1.0
+        self._put_defender(defender, ball)
+
     def wall(self, state, attacker, defender):
         """Ball rolling up the side wall with the attacker behind it: air dribble setup."""
         side = random.choice([-1, 1])
